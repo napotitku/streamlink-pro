@@ -12,6 +12,8 @@ interface ImportMetaEnv {
     readonly VITE_TWITCH_CLIENT_ID: string
     readonly VITE_TWITCH_CHANNEL?: string
     readonly VITE_YOUTUBE_API_KEY?: string
+    /** Dev only: use the local Firebase emulators. */
+    readonly VITE_FIREBASE_EMULATOR?: string
 }
 
 interface ImportMeta {

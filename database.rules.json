@@ -10,8 +10,8 @@
         },
         "currentComment": {
             ".read": true,
-            ".write": "auth != null && root.child('allowedUsers').child(auth.uid).val() === true",
-            ".validate": "!newData.exists() || newData.hasChildren(['type', 'timestamp'])"
+            ".write": "auth != null && root.child('allowedUsers').child(auth.uid).val() === true && (data.child('type').val() !== 'SET_FEATURED' || !data.child('ownerUid').isString() || data.child('ownerUid').val() === auth.uid || (data.child('autoDismissEnabled').val() === true && now > data.child('featuredAt').val() + data.child('autoDismissSeconds').val() * 1000) || !root.child('session/presence').child(data.child('ownerUid').val()).exists() || (data.child('payload/key').isString() && root.child('session/marks').child(data.child('payload/key').val()).child('removed').val() === true))",
+            ".validate": "newData.hasChildren(['type', 'timestamp']) && (newData.child('type').val() !== 'SET_FEATURED' || newData.child('ownerUid').val() === auth.uid)"
         },
         "hypeTrain": {
             ".read": true,
@@ -29,6 +29,52 @@
         "twitchAuth": {
             ".read": false,
             ".write": false
+        },
+        "session": {
+            ".read": "auth != null && root.child('allowedUsers').child(auth.uid).val() === true",
+            "setup": {
+                ".write": "auth != null && root.child('allowedUsers').child(auth.uid).val() === true"
+            },
+            "people": {
+                "$uid": {
+                    ".write": "auth != null && root.child('allowedUsers').child(auth.uid).val() === true && auth.uid === $uid",
+                    ".validate": "newData.isString()"
+                }
+            },
+            "presence": {
+                "$uid": {
+                    "$client": {
+                        ".write": "auth != null && root.child('allowedUsers').child(auth.uid).val() === true && (auth.uid === $uid || (!newData.exists() && now - data.child('seen').val() > 150000))"
+                    }
+                }
+            },
+            "messages": {
+                ".write": "auth != null && root.child('allowedUsers').child(auth.uid).val() === true",
+                ".indexOn": [
+                    "at"
+                ]
+            },
+            "starred": {
+                ".write": "auth != null && root.child('allowedUsers').child(auth.uid).val() === true"
+            },
+            "marks": {
+                ".write": "auth != null && root.child('allowedUsers').child(auth.uid).val() === true"
+            },
+            "queue": {
+                "$key": {
+                    ".write": "auth != null && root.child('allowedUsers').child(auth.uid).val() === true && (!data.exists() || data.child('by').val() === auth.uid || (!newData.exists() && (!root.child('session/presence').child(data.child('by').val()).exists() || root.child('currentComment/payload/key').val() === $key || root.child('session/marks').child($key).child('removed').val() === true || now - data.child('at').val() > 21600000)))",
+                    ".validate": "newData.child('by').val() === auth.uid && newData.hasChildren(['at', 'message'])"
+                }
+            },
+            "stats": {
+                ".write": "auth != null && root.child('allowedUsers').child(auth.uid).val() === true"
+            },
+            "youtube": {
+                ".write": "auth != null && root.child('allowedUsers').child(auth.uid).val() === true"
+            },
+            "quota": {
+                ".write": "auth != null && root.child('allowedUsers').child(auth.uid).val() === true"
+            }
         }
     }
 }

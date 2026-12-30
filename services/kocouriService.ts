@@ -84,6 +84,8 @@ interface KocouriChatClientOptions {
     onModeration: (event: ModerationEvent) => void;
     onStatsUpdate: (stats: Partial<StreamStats>) => void;
     onStatusChange: (status: Status, error?: string) => void;
+    /** This account may not read it; someone else on the dashboard might. */
+    onDenied: () => void;
 }
 
 export class KocouriChatClient {
@@ -113,10 +115,14 @@ export class KocouriChatClient {
             if (this.stopped) return;
             if (!member.exists()) {
                 onStatusChange('error', notMember);
+                this.options.onDenied();
                 return;
             }
         } catch (err) {
-            if (!this.stopped) onStatusChange('error', (err as { code?: string })?.code === 'permission-denied' ? notMember : this.describe(err));
+            if (this.stopped) return;
+            const denied = (err as { code?: string })?.code === 'permission-denied';
+            onStatusChange('error', denied ? notMember : this.describe(err));
+            if (denied) this.options.onDenied();
             return;
         }
 
@@ -265,6 +271,7 @@ export class KocouriChatClient {
     private fail(err: unknown): void {
         if (this.stopped) return;
         this.options.onStatusChange('error', this.describe(err));
+        if ((err as { code?: string })?.code === 'permission-denied') this.options.onDenied();
     }
 
     private describe(err: unknown): string {

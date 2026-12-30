@@ -1,4 +1,5 @@
 import { ChatMessage, StreamStats } from "../types";
+import type { YouTubeCursor } from "./syncService";
 
 type Status = 'online' | 'error' | 'connecting' | 'offline';
 
@@ -40,6 +41,18 @@ const WAIT_FOR_START_MS = 60_000;
 const STATS_INTERVAL_MS = 60_000;
 const ERROR_BACKOFF_MS = 20_000;
 
+/** Where polling got to, shared so that another dashboard can take over without asking YouTube again. */
+export interface CursorStore {
+  load: () => Promise<YouTubeCursor | null>;
+  save: (cursor: YouTubeCursor | null) => void;
+  /** Server time in ms, the clock the cursor's times are on. */
+  now: () => number;
+}
+
+/**
+ * Polls one live chat. Only the dashboard chosen as YouTube's reader runs this (useReaders), and
+ * only while its tab is visible, so the API is never read twice for the same stream.
+ */
 export class YouTubeChatClient {
   private apiKey: string;
   private videoId: string;
@@ -47,12 +60,14 @@ export class YouTubeChatClient {
   private onStatusChange: (status: Status, error?: string) => void;
   private onQuotaUpdate: (units: number) => void;
   private onStatsUpdate?: (stats: Partial<StreamStats>) => void;
+  private cursor: CursorStore;
   private liveChatId: string | null = null;
   private nextPollToken: string | null = null;
+  private pollAfter = 0;
+  private statsAfter = 0;
   private pollInterval = 10_000; // minimum 10 s between chat polls, to save quota
   private timer: ReturnType<typeof setTimeout> | null = null;
   private statsTimer: ReturnType<typeof setTimeout> | null = null;
-  private isPaused = false;
   /** Set when polling must not continue: quota gone, stream over, or a permanent error. */
   private stopped = false;
 
@@ -62,7 +77,8 @@ export class YouTubeChatClient {
     onMessage: (msg: ChatMessage) => void,
     onStatusChange: (status: Status, error?: string) => void,
     onQuotaUpdate: (units: number) => void,
-    onStatsUpdate?: (stats: Partial<StreamStats>) => void
+    onStatsUpdate: (stats: Partial<StreamStats>) => void,
+    cursor: CursorStore
   ) {
     this.apiKey = apiKey;
     this.videoId = this.extractVideoId(videoId);
@@ -70,22 +86,31 @@ export class YouTubeChatClient {
     this.onStatusChange = onStatusChange;
     this.onQuotaUpdate = onQuotaUpdate;
     this.onStatsUpdate = onStatsUpdate;
-
-    document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    this.cursor = cursor;
   }
 
-  private handleVisibilityChange = () => {
-    if (document.visibilityState === 'hidden') {
-      this.isPaused = true;
-      this.clearTimers();
-    } else {
-      this.isPaused = false;
-      if (this.liveChatId && !this.stopped) {
-        this.poll();
-        this.pollStats();
-      }
-    }
-  };
+  private saveCursor() {
+    if (!this.liveChatId || this.stopped) return;
+    this.cursor.save({
+      videoId: this.videoId, liveChatId: this.liveChatId, pageToken: this.nextPollToken,
+      pollAfter: this.pollAfter, statsAfter: this.statsAfter,
+    });
+  }
+
+  /** Continues where the previous reader stopped, waiting out the rest of its interval. */
+  private async resume(): Promise<boolean> {
+    const saved = await this.cursor.load().catch(() => null);
+    if (this.stopped || saved?.videoId !== this.videoId || !saved.liveChatId) return false;
+    this.liveChatId = saved.liveChatId;
+    this.nextPollToken = saved.pageToken ?? null;
+    this.pollAfter = saved.pollAfter;
+    this.statsAfter = saved.statsAfter;
+    const wait = (until: number) => Math.min(STATS_INTERVAL_MS, Math.max(0, until - this.cursor.now()));
+    this.onStatusChange('online');
+    this.timer = setTimeout(() => this.poll(), wait(this.pollAfter));
+    this.statsTimer = setTimeout(() => this.pollStats(), wait(this.statsAfter));
+    return true;
+  }
 
   private extractVideoId(input: string): string {
     if (!input) return '';
@@ -140,6 +165,7 @@ export class YouTubeChatClient {
     }
 
     try {
+      if (await this.resume() || this.stopped) return;
       const videoData = await this.getVideo('liveStreamingDetails,snippet');
       if (this.stopped) return;
 
@@ -173,6 +199,7 @@ export class YouTubeChatClient {
       this.poll();
       this.pollStats();
     } catch (e: any) {
+      if (this.stopped) return;
       // Network error
       this.onStatusChange('error', e.message);
       this.timer = setTimeout(() => this.connect(), ERROR_BACKOFF_MS);
@@ -180,7 +207,7 @@ export class YouTubeChatClient {
   }
 
   private async pollStats() {
-    if (this.isPaused || this.stopped) return;
+    if (this.stopped) return;
 
     try {
       // Every 60 s to save quota
@@ -194,11 +221,14 @@ export class YouTubeChatClient {
     } catch (e) {
       console.error('[YouTube Stats] Error polling:', e);
     }
-    if (!this.stopped && !this.isPaused) this.statsTimer = setTimeout(() => this.pollStats(), STATS_INTERVAL_MS);
+    if (this.stopped) return;
+    this.statsAfter = this.cursor.now() + STATS_INTERVAL_MS;
+    this.saveCursor();
+    this.statsTimer = setTimeout(() => this.pollStats(), STATS_INTERVAL_MS);
   }
 
   private async poll() {
-    if (!this.liveChatId || this.isPaused || this.stopped) return;
+    if (!this.liveChatId || this.stopped) return;
 
     try {
       const url = new URL('https://www.googleapis.com/youtube/v3/liveChat/messages');
@@ -214,6 +244,7 @@ export class YouTubeChatClient {
 
       if (data.error) {
         const { kind, message } = describeYouTubeError(data.error);
+        if (data.error.errors?.[0]?.reason === 'pageTokenInvalid') this.nextPollToken = null;
         if (kind === 'ended') return this.markEnded();
         if (kind !== 'retry') return this.stop('error', message);
         this.onStatusChange('error', message);
@@ -249,8 +280,12 @@ export class YouTubeChatClient {
       if (data.offlineAt) return this.markEnded();
 
       this.onStatusChange('online');
-      if (!this.isPaused) this.timer = setTimeout(() => this.poll(), this.pollInterval);
+      // Saved after the messages, so a reader taking over can't miss any.
+      this.pollAfter = this.cursor.now() + this.pollInterval;
+      this.saveCursor();
+      this.timer = setTimeout(() => this.poll(), this.pollInterval);
     } catch (e: any) {
+      if (this.stopped) return;
       this.onStatusChange('error', e.message);
       this.timer = setTimeout(() => this.poll(), ERROR_BACKOFF_MS);
     }
@@ -259,6 +294,5 @@ export class YouTubeChatClient {
   disconnect() {
     this.stopped = true;
     this.clearTimers();
-    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
   }
 }

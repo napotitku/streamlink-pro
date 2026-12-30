@@ -1,11 +1,11 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Routes, Route, useLocation } from 'react-router-dom';
-import { ChatMessage, Platform } from './types';
+import { ChatMessage, Platform, StreamStats } from './types';
 import Dashboard from './components/Dashboard';
 import Overlay from './components/Overlay';
 import SettingsModal from './components/SettingsModal';
 import LoginPage from './components/LoginPage';
-import { Play, Info } from 'lucide-react';
+import { Play } from 'lucide-react';
 import { useAppSettings } from '@/src/hooks/useAppSettings';
 import { useMessageStore } from '@/src/hooks/useMessageStore';
 import { useChatConnection } from '@/src/hooks/useChatConnection';
@@ -13,18 +13,59 @@ import { useFirebaseAuth } from '@/src/hooks/useFirebaseAuth';
 import AuthHandler from './components/AuthHandler';
 import { useTwitchAuth } from '@/src/hooks/useTwitchAuth';
 import { useKocouriAuth } from '@/src/hooks/useKocouriAuth';
-import { validateTwitchToken } from '@/services/twitchService';
+import { useSharedSession } from '@/src/hooks/useSharedSession';
+import { useTwitchIdentity } from '@/src/hooks/useTwitchIdentity';
+import { usePageVisible } from '@/src/hooks/usePageVisible';
+
+const NOT_CONNECTED: StreamStats = { viewers: 0, status: 'offline', title: 'Not connected' };
 
 const App: React.FC = () => {
   const location = useLocation();
-  const { settings, setSettings, quotaUsage, setQuotaUsage, incrementQuota } = useAppSettings();
+  const { settings, setSettings } = useAppSettings();
   const { user, authReady, isAuthorized, isSigningIn, signIn, signOut } = useFirebaseAuth();
 
   const isOverlay = location.pathname.includes('/overlay');
 
+  const isDashboard = !isOverlay && authReady && isAuthorized;
+
   // All hooks must be called unconditionally — auth gating happens in the return below.
+
+  // Kocouří díra's own sign-in; the overlay never uses it.
+  const kocouri = useKocouriAuth(isDashboard);
+  const { identity: twitchLogin, report: reportTwitchLogin } = useTwitchIdentity(settings.twitchAccessToken, isDashboard);
+  const pageVisible = usePageVisible();
+
+  // An account Kocouří díra refused doesn't offer to read it again until the account or thread changes.
+  const kocouriTarget = `${kocouri.user?.uid} ${settings.kocouriThreadLink}`;
+  const [kocouriDenied, setKocouriDenied] = useState<string | null>(null);
+
+  const session = useSharedSession({
+    user,
+    enabled: isDashboard,
+    settings,
+    setSettings,
+    // What this tab could read for everyone. Only one tab is picked per platform.
+    ranks: {
+      // The broadcaster's own login comes first: only it gets the Hype Train.
+      twitch: settings.twitchChannel && twitchLogin.login && !twitchLogin.authIssue
+        ? (twitchLogin.login === settings.twitchChannel.trim().toLowerCase() ? 0 : 1) : null,
+      // A hidden tab hands YouTube over, or pauses it when nobody else has the dashboard open.
+      youtube: settings.youtubeApiKey && settings.youtubeVideoId && pageVisible ? 0 : null,
+      kocouri: kocouri.user && kocouriDenied !== kocouriTarget ? 0 : null,
+    },
+  });
+  const { updateSettings, readers, quotaUsage } = session;
+
+  const [notice, setNotice] = useState<string | null>(null);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(null), 5000);
+    return () => clearTimeout(timer);
+  }, [notice]);
+
   const {
     state: messageState,
+    chatReady,
     addMessage,
     markAsRead,
     clearFeatured,
@@ -32,84 +73,42 @@ const App: React.FC = () => {
     markAsTrashed,
     toggleInteresting,
     toggleQueued,
-    updateStats,
     applyModeration,
     updateAvatars
-  } = useMessageStore(settings, { restoreFeatured: !isOverlay });
+  } = useMessageStore(session, settings, setNotice);
 
-  // Kocouří díra's own sign-in; the overlay never uses it.
-  const kocouri = useKocouriAuth(!isOverlay && authReady && isAuthorized);
-
-  const { twitchClient, youtubeClient, hypeTrain, simulateHypeTrain } = useChatConnection({
+  const { hypeTrain, simulateHypeTrain } = useChatConnection({
     settings,
     addMessage,
-    updateStats,
-    incrementQuota,
+    incrementQuota: session.addQuota,
+    reads: {
+      twitch: chatReady && !!readers.twitch?.mine,
+      youtube: chatReady && !!readers.youtube?.mine,
+      kocouri: chatReady && !!readers.kocouri?.mine,
+    },
     // Only mark auth ready for writes when the user is actually authorized (or it's the overlay)
     authReady: authReady && (isOverlay || isAuthorized),
     readOnly: isOverlay,
     onModeration: applyModeration,
     onAvatars: updateAvatars,
-    kocouriUid: kocouri.user?.uid ?? null
+    onTwitchLogin: reportTwitchLogin,
+    onKocouriDenied: () => setKocouriDenied(kocouriTarget)
   });
 
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [showLaunchPrompt, setShowLaunchPrompt] = useState(false);
-  const autoDismissTimerRef = useRef<number | null>(null);
-
-
-
-
-  // Keep a ref to settings to access fresh values inside timeouts
-  const settingsRef = useRef(settings);
-  settingsRef.current = settings;
-
-  // Auto-dismiss logic
-  useEffect(() => {
-    if (autoDismissTimerRef.current) {
-      window.clearTimeout(autoDismissTimerRef.current);
-    }
-
-    if (messageState.featuredMessage) {
-      // The master toggle controls all auto-dismissal (pinnedDuration is only for the Pinned widget).
-      // Count from when the message went on air, so a message restored after a reload keeps its timing.
-      const startedAt = messageState.featuredMessage.featuredAt ?? Date.now();
-      const delay = Math.max(0, startedAt + settings.autoDismissSeconds * 1000 - Date.now());
-      if (settings.autoDismissEnabled) {
-        autoDismissTimerRef.current = window.setTimeout(() => {
-          // Double check: ensure master toggle is still on and message is still featured
-          if (settingsRef.current.autoDismissEnabled && messageState.featuredMessage) {
-            markAsRead(messageState.featuredMessage.id);
-          }
-        }, delay);
-      }
-    }
-
-    return () => {
-      if (autoDismissTimerRef.current) window.clearTimeout(autoDismissTimerRef.current);
-    };
-  }, [messageState.featuredMessage, settings.autoDismissEnabled, settings.autoDismissSeconds, markAsRead]);
-
-  // When nothing is on air, the next queued message goes on air.
-  useEffect(() => {
-    if (isOverlay || messageState.featuredMessage || messageState.queue.length === 0) return;
-    featureMessage(messageState.queue[0]);
-  }, [isOverlay, messageState.featuredMessage, messageState.queue, featureMessage]);
 
   // Launch prompt logic
-  useEffect(() => {
-    if (settings.youtubeApiKey && !settings.youtubeVideoId && location.pathname === '/') {
-      setShowLaunchPrompt(true);
-    }
-  }, [settings.youtubeApiKey, settings.youtubeVideoId, location.pathname]);
+  const needsLink = session.ready && !!settings.youtubeApiKey && !settings.youtubeVideoId && location.pathname === '/';
+  // Closes by itself when someone else on the dashboard fills the link in.
+  useEffect(() => setShowLaunchPrompt(needsLink), [needsLink]);
 
-  // Logged in but no channel set (e.g. it was cleared in Settings): use the login's own channel.
+  // Logged in but no channel set: use the login's own channel.
   useEffect(() => {
-    if (!settings.twitchAccessToken || settings.twitchChannel) return;
-    validateTwitchToken(settings.twitchAccessToken)
-      .then(info => { if (info) setSettings(prev => ({ ...prev, twitchChannel: info.login })); })
-      .catch(() => { /* offline — the Twitch client reports it */ });
-  }, [settings.twitchAccessToken, settings.twitchChannel, setSettings]);
+    const login = twitchLogin.login;
+    if (!session.ready || !login || settings.twitchChannel) return;
+    updateSettings(prev => ({ ...prev, twitchChannel: login }));
+  }, [session.ready, twitchLogin.login, settings.twitchChannel, updateSettings]);
 
   const triggerTestMessages = useCallback(() => {
     const dummyNames = ["CyberPunk_2077", "StreamGod", "PixelViper", "GlitchMaster", "NebulaKnight", "EchoAlpha"];
@@ -208,33 +207,45 @@ const App: React.FC = () => {
     setIsSettingsOpen(false); // Close settings to show the widget
   }, [simulateHypeTrain, settings.showHypeTrain]);
 
+  // Without a reader the last shared status is out of date, except for an error, which says why.
+  const statsOf = (platform: Platform): StreamStats => {
+    const shared = session.stats[platform];
+    if (shared && (readers[platform] || shared.status === 'error')) return { ...NOT_CONNECTED, ...shared };
+    return NOT_CONNECTED;
+  };
+
   // Merge state for Dashboard
   const dashboardState = {
     ...messageState,
+    stats: {
+      twitch: { ...statsOf('twitch'), authIssue: twitchLogin.authIssue, tokenExpiresAt: twitchLogin.tokenExpiresAt },
+      youtube: statsOf('youtube'),
+      kocouri: statsOf('kocouri'),
+    },
     settings,
     quotaUsage
   };
 
   const twitchAuth = useTwitchAuth({
-    enabled: !isOverlay && authReady && isAuthorized,
+    enabled: session.ready,
     settings,
-    setSettings,
-    authIssue: messageState.stats.twitch.authIssue,
-    tokenExpiresAt: messageState.stats.twitch.tokenExpiresAt,
+    setSettings: updateSettings,
+    authIssue: twitchLogin.authIssue,
+    tokenExpiresAt: twitchLogin.tokenExpiresAt,
   });
   const handleTwitchLogin = twitchAuth.login;
 
   return (
     <>
       {/* Auth gate: loading splash or login page for non-overlay routes */}
-      {!isOverlay && !authReady && (
+      {!isOverlay && (!authReady || (isAuthorized && !session.ready && !session.error)) && (
         <div className="h-screen w-full bg-slate-950" />
       )}
       {!isOverlay && authReady && (!user || !isAuthorized) && (
         <LoginPage onSignIn={signIn} user={user} isLoading={isSigningIn} />
       )}
       {/* Main app — rendered when authorized or on the overlay route */}
-      {(isOverlay || (authReady && isAuthorized)) && (
+      {(isOverlay || (isDashboard && (session.ready || session.error))) && (
     <div className={`h-screen w-full flex flex-col overflow-hidden ${location.pathname.includes('overlay') ? 'bg-transparent' : 'bg-slate-950'}`}>
       <Routes>
         <Route
@@ -253,6 +264,8 @@ const App: React.FC = () => {
               onOpenSettings={() => setIsSettingsOpen(true)}
               onTwitchLogin={handleTwitchLogin}
               kocouri={kocouri}
+              readers={readers}
+              others={session.others}
             />
           }
         />
@@ -280,6 +293,12 @@ const App: React.FC = () => {
         </div>
       )}
 
+      {!isOverlay && (session.error || !session.connected || notice) && (
+        <div role="status" className="fixed bottom-12 left-1/2 -translate-x-1/2 z-[70] max-w-[min(90vw,560px)] px-4 py-3 rounded-xl border shadow-2xl text-sm bg-slate-900 border-amber-500/50 text-amber-100">
+          {session.error ?? (session.connected ? notice : 'Reconnecting to the server…')}
+        </div>
+      )}
+
       {showLaunchPrompt && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in duration-300">
           <div className="bg-slate-900 border border-slate-800 w-full max-w-md rounded-3xl shadow-2xl p-8 space-y-6 animate-in zoom-in-95 duration-300">
@@ -293,7 +312,7 @@ const App: React.FC = () => {
               </div>
               <h2 className="text-2xl font-black text-white tracking-tight">Launch Stream</h2>
               <p className="text-slate-400 text-sm leading-relaxed">
-                Enter your YouTube stream link or ID to connect.
+                Enter your YouTube stream link or ID to connect. Everyone on the dashboard gets it, and it stays for 6 hours after the stream.
               </p>
             </div>
 
@@ -306,7 +325,8 @@ const App: React.FC = () => {
                   className="w-full bg-slate-950 border border-slate-700 rounded-xl p-4 text-white placeholder:text-slate-600 focus:outline-none focus:border-indigo-500 transition-all font-medium pr-12"
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
-                      setSettings({ ...settings, youtubeVideoId: (e.target as HTMLInputElement).value });
+                      const link = (e.target as HTMLInputElement).value;
+                      updateSettings(prev => ({ ...prev, youtubeVideoId: link }));
                       setShowLaunchPrompt(false);
                     }
                   }}
@@ -314,7 +334,8 @@ const App: React.FC = () => {
                 <button
                   onClick={(e) => {
                     const input = (e.currentTarget.previousSibling as HTMLInputElement);
-                    setSettings({ ...settings, youtubeVideoId: input.value });
+                    const link = input.value;
+                    updateSettings(prev => ({ ...prev, youtubeVideoId: link }));
                     setShowLaunchPrompt(false);
                   }}
                   className="absolute right-2 top-1/2 -translate-y-1/2 p-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg transition-all"
@@ -345,11 +366,9 @@ const App: React.FC = () => {
       {isSettingsOpen && (
         <SettingsModal
           settings={settings}
-          currentQuota={quotaUsage}
           onTriggerTest={triggerTestMessages}
-          onSave={(newSettings, manualQuota) => {
-            setSettings(newSettings);
-            if (manualQuota !== undefined) setQuotaUsage(manualQuota);
+          onSave={(changes) => {
+            updateSettings(prev => ({ ...prev, ...changes }));
             setIsSettingsOpen(false);
           }}
           onClose={() => setIsSettingsOpen(false)}

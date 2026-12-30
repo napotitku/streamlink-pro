@@ -46,7 +46,7 @@ export interface AppSettings {
   twitchChannel: string;
   youtubeVideoId: string;
   youtubeApiKey: string;
-  /** A Kocouří díra thread's link to read; empty follows the planned live stream. Not saved. */
+  /** A Kocouří díra thread's link to read; empty follows the planned live stream. */
   kocouriThreadLink: string;
   showAvatars: boolean;
   fontSize: number;
@@ -58,11 +58,29 @@ export interface AppSettings {
   showSubscriptions: boolean;
 }
 
+/**
+ * Settings everyone on the dashboard shares, kept in Firebase (`session/setup`). The two links are
+ * forgotten 6 hours after the stream was last live. The rest of AppSettings stays on each computer.
+ */
+export type SharedSettings = Pick<AppSettings,
+  'youtubeVideoId' | 'kocouriThreadLink' | 'twitchChannel' |
+  'autoDismissEnabled' | 'autoDismissSeconds' | 'showHypeTrain' | 'showSubscriptions'>;
+
+export interface OnAirInfo {
+  mine: boolean;
+  /** Someone else's, so it can't be replaced or taken off yet. */
+  locked: boolean;
+  ownerName: string;
+  /** Seconds it stays on air, 0 = until dismissed. */
+  durationSeconds: number;
+}
+
 export interface AppState {
   messages: ChatMessage[];
   featuredMessage: ChatMessage | null;
-  /** IDs of messages lined up to go on air next, in order. */
-  queue: string[];
+  onAir: OnAirInfo | null;
+  /** Messages lined up to go on air next, in order. */
+  queued: { message: ChatMessage; mine: boolean; name: string; canRemove: boolean }[];
   stats: Record<Platform, StreamStats>;
   settings: AppSettings;
   quotaUsage: number;

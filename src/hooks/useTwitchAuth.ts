@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppSettings } from '@/types';
 import {
     TwitchSession,
@@ -32,7 +32,8 @@ interface Options {
     /** True on the dashboard once the Google user is signed in and allowlisted. */
     enabled: boolean;
     settings: AppSettings;
-    setSettings: React.Dispatch<React.SetStateAction<AppSettings>>;
+    /** Saves settings, the shared ones for everyone (useSharedSession). */
+    setSettings: (update: (prev: AppSettings) => AppSettings) => void;
     authIssue?: 'expired' | 'scopes';
     tokenExpiresAt?: number;
 }
@@ -50,19 +51,19 @@ export function useTwitchAuth({ enabled, settings, setSettings, authIssue, token
 
     const redirect = useRef<TwitchRedirectResult>(takeTwitchRedirect());
 
-    const applySession = useCallback((session: TwitchSession, newLogin: boolean) => {
+    const applySession = useCallback((session: TwitchSession) => {
         setSettings(prev => ({
             ...prev,
             twitchAccessToken: session.accessToken,
-            // A fresh login switches to that account's channel; a renewal keeps the chosen channel.
-            twitchChannel: newLogin || !prev.twitchChannel ? session.login : prev.twitchChannel,
+            // The channel is shared, so a co-streamer logging in must not switch it to their own.
+            twitchChannel: prev.twitchChannel || session.login,
         }));
     }, [setSettings]);
 
     /** Ask the server for a new access token. Returns false if there's no usable saved login. */
     const renew = useCallback(async (): Promise<boolean> => {
         try {
-            applySession(await refreshTwitchToken(), false);
+            applySession(await refreshTwitchToken());
             return true;
         } catch (err) {
             const code = callableErrorCode(err);
@@ -85,7 +86,7 @@ export function useTwitchAuth({ enabled, settings, setSettings, authIssue, token
         }
         setBusy(true);
         exchangeTwitchCode(result.code)
-            .then(session => { applySession(session, true); setError(null); })
+            .then(session => { applySession(session); setError(null); })
             .catch(err => {
                 console.error('[TwitchAuth] Twitch login failed:', err);
                 setError((err as Error).message || 'Twitch login failed. Try again.');
@@ -132,7 +133,7 @@ export function useTwitchAuth({ enabled, settings, setSettings, authIssue, token
 
     const logout = useCallback(async () => {
         const current = token;
-        setSettings(prev => ({ ...prev, twitchAccessToken: '', twitchChannel: '' }));
+        setSettings(prev => ({ ...prev, twitchAccessToken: '' })); // the channel stays, others may be reading it
         try {
             await forgetTwitchLogin(current || undefined);
         } catch (err) {

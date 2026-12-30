@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Virtuoso, VirtuosoHandle } from 'react-virtuoso';
-import { Check, Copy, Layers, Settings, X, Zap } from 'lucide-react';
+import { Check, Copy, Layers, Settings, Users, X, Zap } from 'lucide-react';
 import { AppState, ChatMessage, HypeTrainData, StreamStats } from '../types';
+import type { SharedSession } from '@/src/hooks/useSharedSession';
 import MessageItem from './MessageItem';
 import { PinnedMessagesWidget } from './PinnedMessagesWidget';
 import StatusMenu from './StatusMenu';
@@ -24,6 +25,9 @@ interface DashboardProps {
   onOpenSettings: () => void;
   onTwitchLogin: () => void;
   kocouri: KocouriAuth;
+  readers: SharedSession['readers'];
+  /** Names of the other people with the dashboard open. */
+  others: string[];
 }
 
 type Filter = 'all' | 'unread' | 'money' | 'subs' | 'starred';
@@ -82,17 +86,18 @@ const SectionHeading: React.FC<{ children: React.ReactNode; right?: React.ReactN
 const OnAirPanel: React.FC<{
   featured: ChatMessage | null;
   hypeTrain?: HypeTrainData | null;
-  autoDismissEnabled: boolean;
-  autoDismissSeconds: number;
+  onAir: AppState['onAir'];
   onClear: () => void;
-}> = ({ featured, hypeTrain, autoDismissEnabled, autoDismissSeconds, onClear }) => {
+}> = ({ featured, hypeTrain, onAir, onClear }) => {
+  const duration = onAir?.durationSeconds ?? 0;
+  const locked = !!onAir?.locked;
   // Keep the last message around so the preview can animate it out.
   const [shown, setShown] = useState<ChatMessage | null>(featured);
   useEffect(() => { if (featured) setShown(featured); }, [featured]);
 
-  const counting = !!featured && autoDismissEnabled && !!featured.featuredAt;
+  const counting = !!featured && duration > 0 && !!featured.featuredAt;
   const now = useNow(250, counting);
-  const secondsLeft = counting ? Math.max(0, Math.ceil((featured!.featuredAt! + autoDismissSeconds * 1000 - now) / 1000)) : null;
+  const secondsLeft = counting ? Math.max(0, Math.ceil((featured!.featuredAt! + duration * 1000 - now) / 1000)) : null;
 
   return (
     <div className="flex flex-col gap-3">
@@ -103,7 +108,7 @@ const OnAirPanel: React.FC<{
       }>
         <span className={`flex items-center gap-1.5 ${featured ? 'text-red-400' : ''}`}>
           <span className={`w-2 h-2 rounded-full ${featured ? 'bg-red-500 animate-pulse motion-reduce:animate-none' : 'bg-slate-600'}`} />
-          On air
+          On air{onAir && !onAir.mine && onAir.ownerName ? ` · ${onAir.ownerName}` : ''}
         </span>
       </SectionHeading>
 
@@ -112,7 +117,7 @@ const OnAirPanel: React.FC<{
           message={shown}
           visible={!!featured}
           hypeTrain={hypeTrain}
-          durationSeconds={autoDismissEnabled ? autoDismissSeconds : 0}
+          durationSeconds={duration}
           featuredAt={featured?.featuredAt ?? null}
         />
         {!featured && !hypeTrain?.isActive && (
@@ -125,16 +130,16 @@ const OnAirPanel: React.FC<{
       <button
         type="button"
         onClick={onClear}
-        disabled={!featured}
+        disabled={!featured || locked}
         className="self-start px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-900 text-xs font-bold text-slate-200 hover:border-red-500/60 hover:text-red-300 disabled:opacity-40 disabled:hover:border-slate-700 disabled:hover:text-slate-200"
       >
-        Take off air · Esc
+        {locked ? `Only ${onAir!.ownerName} can take it off` : 'Take off air · Esc'}
       </button>
     </div>
   );
 };
 
-const QueuePanel: React.FC<{ queue: ChatMessage[]; onRemove: (id: string) => void }> = ({ queue, onRemove }) => (
+const QueuePanel: React.FC<{ queue: AppState['queued']; onRemove: (id: string) => void }> = ({ queue, onRemove }) => (
   <div className="flex flex-col gap-2">
     <SectionHeading right={<span className="normal-case tracking-normal font-mono text-[11px] text-slate-400">{queue.length ? `${queue.length} queued` : ''}</span>}>
       Up next
@@ -143,14 +148,17 @@ const QueuePanel: React.FC<{ queue: ChatMessage[]; onRemove: (id: string) => voi
       <p className="text-xs text-slate-500 leading-relaxed">Press <kbd className="kbd">Q</kbd> on a message to line it up. It goes on air when the current one ends.</p>
     ) : (
       <ol className="flex flex-col gap-1.5">
-        {queue.map((m, i) => (
+        {queue.map(({ message: m, mine, name, canRemove }, i) => (
           <li key={m.id} className="flex items-center gap-2 px-2.5 py-2 rounded-lg border border-dashed border-slate-700 text-[13px] min-w-0">
             <span className="font-mono text-[11px] text-slate-500">{i + 1}</span>
             <b className="shrink-0 text-slate-100">{m.author}</b>
             <span className="truncate text-slate-400 min-w-0">{m.text}</span>
-            <button type="button" onClick={() => onRemove(m.id)} aria-label={`Remove ${m.author} from queue`} className="ml-auto shrink-0 p-1 rounded text-slate-500 hover:text-white hover:bg-slate-800">
-              <X size={12} />
-            </button>
+            {!mine && <span className="ml-auto shrink-0 text-[10px] font-bold text-indigo-300">{name}</span>}
+            {canRemove && (
+              <button type="button" onClick={() => onRemove(m.id)} aria-label={`Remove ${m.author} from queue`} className={`${mine ? 'ml-auto ' : ''}shrink-0 p-1 rounded text-slate-500 hover:text-white hover:bg-slate-800`}>
+                <X size={12} />
+              </button>
+            )}
           </li>
         ))}
       </ol>
@@ -193,7 +201,7 @@ const isTypingTarget = (el: EventTarget | null) => {
 
 const Dashboard: React.FC<DashboardProps> = ({
   state, hypeTrain, shortcutsEnabled,
-  onFeature, onMarkRead, onMarkTrash, onToggleInteresting, onToggleQueue, onClearFeatured, onOpenSettings, onTwitchLogin, kocouri,
+  onFeature, onMarkRead, onMarkTrash, onToggleInteresting, onToggleQueue, onClearFeatured, onOpenSettings, onTwitchLogin, kocouri, readers, others,
 }) => {
   const [filter, setFilter] = useState<Filter>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -206,11 +214,7 @@ const Dashboard: React.FC<DashboardProps> = ({
     () => Object.fromEntries(FILTERS.map(f => [f.id, state.messages.filter(f.test).length])) as Record<Filter, number>,
     [state.messages]
   );
-  const queuePositions = useMemo(() => new Map(state.queue.map((id, i) => [id, i + 1])), [state.queue]);
-  const queuedMessages = useMemo(
-    () => state.queue.map(id => state.messages.find(m => m.id === id)).filter((m): m is ChatMessage => !!m),
-    [state.queue, state.messages]
-  );
+  const queuePositions = useMemo(() => new Map(state.queued.map((q, i) => [q.message.id, i + 1])), [state.queued]);
 
   const copyOverlayUrl = () => {
     const url = `${window.location.origin}${window.location.pathname}#/overlay`;
@@ -266,8 +270,9 @@ const Dashboard: React.FC<DashboardProps> = ({
 
   const twitchConfigured = !!settings.twitchChannel;
   const youtubeConfigured = !!(settings.youtubeApiKey && settings.youtubeVideoId);
-  const kocouriConfigured = !!kocouri.user;
-  const needsTwitchLogin = twitchConfigured && (!!state.stats.twitch.authIssue || !settings.twitchAccessToken);
+  const kocouriConfigured = !!kocouri.user || !!readers.kocouri;
+  // Not needed while someone else's login reads the chat for everyone.
+  const needsTwitchLogin = twitchConfigured && !readers.twitch && (!!state.stats.twitch.authIssue || !settings.twitchAccessToken);
 
   return (
     <div className="flex flex-col h-full w-full bg-slate-950 text-slate-100 overflow-hidden">
@@ -283,6 +288,11 @@ const Dashboard: React.FC<DashboardProps> = ({
           {kocouriConfigured && <KocouriPill stats={state.stats.kocouri} />}
         </div>
         <div className="ml-auto flex items-center gap-2">
+          {others.length > 0 && (
+            <span className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-indigo-300 max-w-[220px]" title={`Also on the dashboard: ${others.join(', ')}`}>
+              <Users size={13} className="shrink-0" /> <span className="truncate">{others.join(', ')}</span>
+            </span>
+          )}
           {needsTwitchLogin && (
             <button type="button" onClick={onTwitchLogin} className="px-3 py-1.5 rounded-lg bg-[#9146FF] hover:bg-[#7a2ce8] text-white text-xs font-bold">
               {settings.twitchAccessToken ? 'Reconnect Twitch' : 'Log in to Twitch'}
@@ -293,6 +303,8 @@ const Dashboard: React.FC<DashboardProps> = ({
             youtube={state.stats.youtube}
             kocouri={state.stats.kocouri}
             kocouriAuth={kocouri}
+            readers={readers}
+            twitchLoggedIn={!!settings.twitchAccessToken}
             twitchChannel={settings.twitchChannel}
             youtubeConfigured={youtubeConfigured}
             quotaUsage={state.quotaUsage}
@@ -384,11 +396,10 @@ const Dashboard: React.FC<DashboardProps> = ({
           <OnAirPanel
             featured={state.featuredMessage}
             hypeTrain={hypeTrain}
-            autoDismissEnabled={settings.autoDismissEnabled}
-            autoDismissSeconds={settings.autoDismissSeconds}
+            onAir={state.onAir}
             onClear={onClearFeatured}
           />
-          <QueuePanel queue={queuedMessages} onRemove={onToggleQueue} />
+          <QueuePanel queue={state.queued} onRemove={onToggleQueue} />
           {hypeTrain?.isActive && <HypeTrainCard data={hypeTrain} />}
           <PinnedMessagesWidget messages={state.messages} onMessageClick={(id) => scrollToMessage(id, true)} />
         </aside>

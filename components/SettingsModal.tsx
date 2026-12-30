@@ -9,9 +9,9 @@ import { X, Save, Key, Twitch, Info, ShieldCheck, Beaker, Clock, Radio, Settings
 
 interface SettingsModalProps {
   settings: AppSettings;
-  currentQuota: number;
   onTriggerTest: () => void;
-  onSave: (settings: AppSettings, manualQuota?: number) => void;
+  /** Only what was changed here, so it can't undo what someone else changed meanwhile. */
+  onSave: (changes: Partial<AppSettings>) => void;
   onClose: () => void;
   /** Logs out of Twitch, including the login saved on the server. */
   onTwitchLogout?: () => void;
@@ -23,23 +23,21 @@ interface SettingsModalProps {
 
 type Tab = 'stream' | 'interaction' | 'dev';
 
-const SettingsModal: React.FC<SettingsModalProps> = ({ settings, currentQuota, onTriggerTest, onSave, onClose, onTwitchLogout, kocouri, onSimulateDonation, onSimulateHypeTrain, onSimulateSubscription }) => {
+const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onTriggerTest, onSave, onClose, onTwitchLogout, kocouri, onSimulateDonation, onSimulateHypeTrain, onSimulateSubscription }) => {
   const [formData, setFormData] = useState<AppSettings>(settings);
-  const [manualQuota, setManualQuota] = useState<number>(currentQuota);
+  const [initial] = useState<AppSettings>(settings);
   const [activeTab, setActiveTab] = useState<Tab>('stream');
-
-  const formatCurrency = (amount: number, currency = 'USD') => {
-    return new Intl.NumberFormat('en-US', {
-      style: 'currency',
-      currency: currency,
-    }).format(amount);
-  };
 
   const tabs: { id: Tab; label: string; icon: React.ReactNode }[] = [
     { id: 'stream', label: 'Stream', icon: <Radio size={16} /> },
     { id: 'interaction', label: 'Interactions', icon: <Clock size={16} /> },
     { id: 'dev', label: 'Developer', icon: <Beaker size={16} /> },
   ];
+
+  const save = () => {
+    const keys = (Object.keys(formData) as (keyof AppSettings)[]).filter(k => formData[k] !== initial[k] && k !== 'twitchAccessToken');
+    onSave(Object.fromEntries(keys.map(k => [k, formData[k]])));
+  };
 
   const handleTwitchLogin = () => {
     if (!startTwitchLogin(formData.twitchClientId)) {
@@ -97,7 +95,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ settings, currentQuota, o
                       <div className="flex flex-col">
                         <span className="text-white text-xs font-bold">
                           {formData.twitchAccessToken
-                            ? `Connected as ${formData.twitchChannel || 'User'}`
+                            ? 'Connected'
                             : 'Not Connected'}
                         </span>
                         <span className="text-[10px] text-slate-500">
@@ -109,7 +107,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ settings, currentQuota, o
                     </div>
                     {formData.twitchAccessToken ? (
                       <button
-                        onClick={() => { onTwitchLogout?.(); setFormData({ ...formData, twitchAccessToken: '', twitchChannel: '' }); }}
+                        onClick={() => { onTwitchLogout?.(); setFormData({ ...formData, twitchAccessToken: '' }); }}
                         className="flex items-center gap-1.5 px-3 py-1.5 bg-red-500/10 hover:bg-red-500/20 text-red-500 border border-red-500/20 rounded-lg text-[10px] font-black uppercase tracking-wider transition-all"
                         title="Log out and clear stored token"
                       >
@@ -124,6 +122,20 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ settings, currentQuota, o
                       </button>
                     )}
                   </div>
+                </div>
+
+                <div className="space-y-2">
+                  <label htmlFor="twitch-channel" className="text-[10px] text-slate-500 font-bold uppercase tracking-wider ml-1">
+                    Channel (shared by everyone)
+                  </label>
+                  <input
+                    id="twitch-channel"
+                    type="text"
+                    placeholder="Twitch channel name"
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl p-4 text-white placeholder:text-slate-700 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all font-medium"
+                    value={formData.twitchChannel}
+                    onChange={e => setFormData({ ...formData, twitchChannel: e.target.value.trim() })}
+                  />
                 </div>
               </div>
 
@@ -396,7 +408,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ settings, currentQuota, o
               Cancel
             </button>
             <button
-              onClick={() => onSave(formData, manualQuota)}
+              onClick={() => save()}
               className="flex items-center gap-2 px-8 py-3 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-black text-xs uppercase tracking-widest shadow-xl shadow-indigo-600/20 transition-all active:scale-95"
             >
               <Save size={18} /> Save

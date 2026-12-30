@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { ExternalLink, LogIn, LogOut } from 'lucide-react';
 import { StreamStats } from '../types';
 import type { KocouriAuth } from '@/src/hooks/useKocouriAuth';
+import type { SharedSession } from '@/src/hooks/useSharedSession';
 
 export const QUOTA_LIMIT = 10000;
 /** useTwitchAuth renews the token this long before it expires. */
@@ -38,6 +39,10 @@ interface StatusMenuProps {
     youtube: StreamStats;
     kocouri: StreamStats;
     kocouriAuth: KocouriAuth;
+    /** Whose dashboard reads each platform for everyone. */
+    readers: SharedSession['readers'];
+    /** On this computer; someone else's login may be reading the chat. */
+    twitchLoggedIn: boolean;
     twitchChannel: string;
     youtubeConfigured: boolean;
     quotaUsage: number;
@@ -48,7 +53,11 @@ interface StatusMenuProps {
 const chatLevel = (s: StreamStats, configured: boolean): Level =>
     !configured ? 'idle' : s.status === 'online' ? 'ok' : s.status === 'connecting' ? 'warn' : s.status === 'error' ? 'error' : 'idle';
 
-const StatusMenu: React.FC<StatusMenuProps> = ({ twitch, youtube, kocouri, kocouriAuth, twitchChannel, youtubeConfigured, quotaUsage, onTwitchLogin, onOpenSettings }) => {
+/** Says so when the chat comes through someone else's dashboard. */
+const ReadBy: React.FC<{ reader: { name: string; mine: boolean } | null }> = ({ reader }) =>
+    reader && !reader.mine ? <span className="block text-[11px] text-slate-500">read by {reader.name}</span> : null;
+
+const StatusMenu: React.FC<StatusMenuProps> = ({ twitch, youtube, kocouri, kocouriAuth, readers, twitchLoggedIn, twitchChannel, youtubeConfigured, quotaUsage, onTwitchLogin, onOpenSettings }) => {
     const [open, setOpen] = useState(false);
     const rootRef = useRef<HTMLDivElement>(null);
 
@@ -66,12 +75,13 @@ const StatusMenu: React.FC<StatusMenuProps> = ({ twitch, youtube, kocouri, kocou
     const renewsIn = twitch.tokenExpiresAt ? twitch.tokenExpiresAt - RENEW_BEFORE_MS - Date.now() : null;
     const twitchConfigured = !!twitchChannel;
     const twitchChat = chatLevel(twitch, twitchConfigured);
-    const loginLevel: Level = twitch.authIssue ? 'error' : !twitchConfigured ? 'idle' : 'ok';
+    const loginLevel: Level = twitch.authIssue ? 'error' : !twitchConfigured || !twitchLoggedIn ? 'idle' : 'ok';
     const ytChat = chatLevel(youtube, youtubeConfigured);
     const quotaPct = Math.min(100, (quotaUsage / QUOTA_LIMIT) * 100);
     const quotaLevel: Level = quotaPct >= 100 ? 'error' : quotaPct > 80 ? 'warn' : 'ok';
 
-    const kocouriConfigured = !!kocouriAuth.user;
+    const signedIn = !!kocouriAuth.user;
+    const kocouriConfigured = signedIn || !!readers.kocouri;
     // "No live stream planned" is the normal state between streams, not a problem.
     const kdChat: Level = !kocouriConfigured ? (kocouriAuth.error ? 'error' : 'idle') : kocouri.status === 'online' ? 'ok' : kocouri.status === 'connecting' ? 'warn' : kocouri.status === 'error' ? 'error' : 'idle';
 
@@ -95,12 +105,13 @@ const StatusMenu: React.FC<StatusMenuProps> = ({ twitch, youtube, kocouri, kocou
                 <div className="absolute right-0 top-[calc(100%+8px)] z-40 w-[300px] max-w-[85vw] rounded-xl border border-slate-700 bg-slate-900 p-4 shadow-2xl shadow-black/60">
                     <div className="text-[10px] font-black uppercase tracking-[0.15em] text-slate-500 mb-1">Twitch</div>
                     <Row level={twitchChat} label="Chat">
-                        {!twitchConfigured ? 'Not set up' : twitch.status === 'online' ? `#${twitchChannel}` : twitch.status === 'connecting' ? 'Connecting…' : (twitch.errorMessage || 'Offline')}
+                        {!twitchConfigured ? 'Not set up' : twitch.status === 'online' ? `#${twitchChannel}` : twitch.status === 'connecting' ? 'Connecting…' : (twitch.errorMessage || (twitchLoggedIn ? 'Offline' : 'Needs a login'))}
+                        <ReadBy reader={readers.twitch} />
                     </Row>
                     <Row level={loginLevel} label="Login">
-                        {twitch.authIssue === 'expired' ? 'Expired' : twitch.authIssue === 'scopes' ? 'Needs new permissions' : !twitchConfigured ? '—' : renewsIn !== null && renewsIn > 0 ? `Auto-renews in ${formatDuration(renewsIn)}` : 'Connected'}
+                        {twitch.authIssue === 'expired' ? 'Expired' : twitch.authIssue === 'scopes' ? 'Needs new permissions' : !twitchConfigured ? '—' : !twitchLoggedIn ? 'Not logged in' : renewsIn !== null && renewsIn > 0 ? `Auto-renews in ${formatDuration(renewsIn)}` : 'Connected'}
                     </Row>
-                    {(twitch.authIssue || twitch.status === 'error') && (
+                    {(twitch.authIssue || (twitch.status === 'error' && !readers.twitch)) && (
                         <button
                             type="button"
                             onClick={onTwitchLogin}
@@ -113,6 +124,7 @@ const StatusMenu: React.FC<StatusMenuProps> = ({ twitch, youtube, kocouri, kocou
                     <div className="text-[10px] font-black uppercase tracking-[0.15em] text-slate-500 mt-3 mb-1">YouTube</div>
                     <Row level={ytChat} label="Chat">
                         {!youtubeConfigured ? 'No stream set' : youtube.status === 'online' ? 'Polling' : youtube.status === 'connecting' ? (youtube.errorMessage || 'Connecting…') : (youtube.errorMessage || 'Offline')}
+                        <ReadBy reader={readers.youtube} />
                     </Row>
                     <Row level={quotaLevel} label="API quota">
                         {quotaUsage.toLocaleString()} / {QUOTA_LIMIT.toLocaleString()}
@@ -124,8 +136,9 @@ const StatusMenu: React.FC<StatusMenuProps> = ({ twitch, youtube, kocouri, kocou
                     <div className="text-[10px] font-black uppercase tracking-[0.15em] text-slate-500 mt-3 mb-1">Kocouří díra</div>
                     <Row level={kdChat} label="Thread">
                         {!kocouriConfigured ? (kocouriAuth.error || 'Not signed in') : kocouri.status === 'online' ? kocouri.title : kocouri.status === 'connecting' ? 'Connecting…' : (kocouri.errorMessage || 'Offline')}
+                        <ReadBy reader={readers.kocouri} />
                     </Row>
-                    {kocouriConfigured ? (
+                    {signedIn ? (
                         <div className="flex items-center justify-between gap-2 py-1 text-[11px] text-slate-500">
                             <span className="truncate">{kocouriAuth.user?.email}</span>
                             <button type="button" onClick={kocouriAuth.signOut} className="shrink-0 flex items-center gap-1 text-slate-400 hover:text-white"><LogOut size={11} /> Sign out</button>
